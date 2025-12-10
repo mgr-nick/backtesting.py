@@ -362,17 +362,21 @@ class Position:
     @property
     def size(self) -> float:
         """Position size in units of asset. Negative if position is short."""
-        return sum(trade.size for trade in self.__broker.trades)
+        if self.__broker._trade_sums_dirty:
+            self.__broker._recalculate_trade_sums()
+        return self.__broker._open_trade_size_sum
 
     @property
     def pl(self) -> float:
         """Profit (positive) or loss (negative) of the current position in cash units."""
-        return sum(trade.pl for trade in self.__broker.trades)
+        return self.__broker.unrealized_pl
 
     @property
     def pl_pct(self) -> float:
         """Profit (positive) or loss (negative) of the current position in percent."""
-        total_invested = sum(trade.entry_price * abs(trade.size) for trade in self.__broker.trades)
+        if self.__broker._trade_sums_dirty:
+            self.__broker._recalculate_trade_sums()
+        total_invested = self.__broker._open_trade_entry_abs_value_sum
         return (self.pl / total_invested) * 100 if total_invested else 0
 
     @property
@@ -772,6 +776,10 @@ class _Broker:
         self.trades: List[Trade] = []
         self.position = Position(self)
         self.closed_trades: List[Trade] = []
+        self._trade_sums_dirty = True
+        self._open_trade_size_sum = 0
+        self._open_trade_entry_value_sum = 0.0
+        self._open_trade_entry_abs_value_sum = 0.0
 
     def _commission_func(self, order_size, price):
         return self._commission_fixed + abs(order_size) * price * self._commission_relative
@@ -829,6 +837,28 @@ class _Broker:
 
         return order
 
+    def _mark_trade_sums_dirty(self) -> None:
+        self._trade_sums_dirty = True
+
+    def _recalculate_trade_sums(self) -> None:
+        self._open_trade_size_sum = sum(int(trade.size) for trade in self.trades)
+        self._open_trade_entry_value_sum = sum(
+            trade.size * trade.entry_price for trade in self.trades
+        )
+        self._open_trade_entry_abs_value_sum = sum(
+            abs(trade.size) * trade.entry_price for trade in self.trades
+        )
+        self._trade_sums_dirty = False
+
+    @property
+    def unrealized_pl(self) -> float:
+        if self._trade_sums_dirty:
+            self._recalculate_trade_sums()
+        if not self.trades:
+            return 0.0
+        current_price = float(self._data.current_value("Close"))
+        return current_price * self._open_trade_size_sum - self._open_trade_entry_value_sum
+
     @property
     def last_price(self) -> float:
         """ Price at the last (current) close. """
@@ -843,7 +873,7 @@ class _Broker:
 
     @property
     def equity(self) -> float:
-        return self._cash + sum(trade.pl for trade in self.trades)
+        return self._cash + self.unrealized_pl
 
     @property
     def margin_available(self) -> float:
@@ -870,7 +900,9 @@ class _Broker:
 
     def _process_orders(self):
         data = self._data
-        open, high, low = data.Open[-1], data.High[-1], data.Low[-1]
+        open_price = data.current_value("Open")
+        high_price = data.current_value("High")
+        low_price = data.current_value("Low")
         reprocess_orders = False
 
         # Process orders
@@ -883,7 +915,9 @@ class _Broker:
             # Check if stop condition was hit
             stop_price = order.stop
             if stop_price:
-                is_stop_hit = ((high >= stop_price) if order.is_long else (low <= stop_price))
+                is_stop_hit = (
+                    high_price >= stop_price if order.is_long else low_price <= stop_price
+                )
                 if not is_stop_hit:
                     continue
 
@@ -894,7 +928,9 @@ class _Broker:
             # Determine purchase price.
             # Check if limit order can be filled.
             if order.limit:
-                is_limit_hit = low <= order.limit if order.is_long else high >= order.limit
+                is_limit_hit = (
+                    low_price <= order.limit if order.is_long else high_price >= order.limit
+                )
                 # When stop and limit are hit within the same bar, we pessimistically
                 # assume limit was hit before the stop (i.e. "before it counts")
                 is_limit_hit_before_stop = (is_limit_hit and
@@ -905,14 +941,20 @@ class _Broker:
                     continue
 
                 # stop_price, if set, was hit within this bar
-                price = (min(stop_price or open, order.limit)
-                         if order.is_long else
-                         max(stop_price or open, order.limit))
+                price = (
+                    min(stop_price or open_price, order.limit)
+                    if order.is_long
+                    else max(stop_price or open_price, order.limit)
+                )
             else:
                 # Market-if-touched / market order
                 # Contingent orders always on next open
                 prev_close = data.Close[-2]
-                price = prev_close if self._trade_on_close and not order.is_contingent else open
+                price = (
+                    prev_close
+                    if self._trade_on_close and not order.is_contingent
+                    else open_price
+                )
                 if stop_price:
                     price = max(price, stop_price) if order.is_long else min(price, stop_price)
 
@@ -1018,12 +1060,28 @@ class _Broker:
                         reprocess_orders = True
                     # Order.stop and TP hit within the same bar, but SL wasn't. This case
                     # is not ambiguous, because stop and TP go in the same price direction.
-                    elif stop_price and not order.limit and order.tp and (
-                            (order.is_long and order.tp <= high and (order.sl or -np.inf) < low) or
-                            (order.is_short and order.tp >= low and (order.sl or np.inf) > high)):
+                    elif (
+                        stop_price
+                        and not order.limit
+                        and order.tp
+                        and (
+                            (
+                                order.is_long
+                                and order.tp <= high_price
+                                and (order.sl or -np.inf) < low_price
+                            )
+                            or (
+                                order.is_short
+                                and order.tp >= low_price
+                                and (order.sl or np.inf) > high_price
+                            )
+                        )
+                    ):
                         reprocess_orders = True
-                    elif (low <= (order.sl or -np.inf) <= high or
-                          low <= (order.tp or -np.inf) <= high):
+                    elif (
+                        low_price <= (order.sl or -np.inf) <= high_price
+                        or low_price <= (order.tp or -np.inf) <= high_price
+                    ):
                         warnings.warn(
                             f"({data.index[-1]}) A contingent SL/TP order would execute in the "
                             "same bar its parent stop/limit order was turned into a trade. "
@@ -1043,6 +1101,7 @@ class _Broker:
     def _reduce_trade(self, trade: Trade, price: float, size: float, time_index: int):
         assert trade.size * size < 0
         assert abs(trade.size) >= abs(size)
+        self._mark_trade_sums_dirty()
 
         size_left = trade.size + size
         assert size_left * trade.size >= 0
@@ -1063,6 +1122,7 @@ class _Broker:
         self._close_trade(close_trade, price, time_index)
 
     def _close_trade(self, trade: Trade, price: float, time_index: int):
+        self._mark_trade_sums_dirty()
         self.trades.remove(trade)
         if trade._sl_order:
             self.orders.remove(trade._sl_order)
@@ -1086,6 +1146,7 @@ class _Broker:
         self.trades.append(trade)
         # Apply broker commission at trade open
         self._cash -= self._commission(size, price)
+        self._mark_trade_sums_dirty()
         # Create SL/TP (bracket) orders.
         if tp:
             trade.tp = tp
